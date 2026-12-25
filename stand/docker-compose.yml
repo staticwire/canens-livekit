@@ -1,0 +1,321 @@
+# Copyright 2026 Element Creations Ltd.
+#
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Element-Commercial
+# Please see LICENSE in the repository root for full details.
+
+# Self-contained MatrixRTC backend: Synapse + lk-jwt-service + LiveKit SFU.
+# Used by the e2e_call integration test (CI) and for local development.
+# See README.md. All state lives under ./data/ (git-ignored).
+
+name: matrix-rtc-backend
+
+volumes:
+  # Synapse state (sqlite DB, media, signing key). See the synapse service's
+  # volumes comment for why this must not be a bind mount.
+  synapse-data:
+  synapse2-data:
+  synapse3-data:
+
+services:
+  # One-shot, idempotent: mints the self-signed cert Synapse's federation
+  # listener needs. lk-jwt-service validates OpenID tokens over the federation
+  # API, which gomatrixserverlib only speaks over HTTPS —
+  # LIVEKIT_INSECURE_SKIP_VERIFY_TLS skips certificate *verification*, not TLS
+  # itself. The cert never leaves the compose network and is generated, not
+  # committed, so no private key lives in git.
+  init-certs:
+    image: alpine/openssl:3.3.2
+    entrypoint: /bin/sh
+    command:
+      - -c
+      - |
+        for name in synapse synapse2 synapse3; do
+          [ -f /certs/$$name.key ] || openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout /certs/$$name.key -out /certs/$$name.crt -days 3650 \
+            -subj "/CN=$$name" -addext "subjectAltName=DNS:$$name" || exit 1
+        done
+    volumes:
+      - ./data/tls:/certs
+
+  # Pinned: 1.161.0 is the first release with everything the stack uses —
+  # MSC4354 sticky events, MSC4140's single-delay lookup, and MSC4512
+  # application-service proxying + MSC4502 `is_joined`, which route MSC4195's
+  # C-S endpoints (`/rtc/livekit/…`) to lk-jwt-service. Bump deliberately.
+  synapse:
+    image: ghcr.io/element-hq/synapse:v1.161.0
+    # The service name doubles as server_name: gomatrixserverlib's federation
+    # discovery (well-known -> SRV -> <server_name>:8448) resolves it inside
+    # the compose network, so lk-jwt-service reaches the TLS listener directly.
+    environment:
+      SYNAPSE_CONFIG_PATH: /cfg/homeserver.yaml
+      UID: "0"
+      GID: "0"
+    volumes:
+      - ./synapse/homeserver.yaml:/cfg/homeserver.yaml:ro
+      - ./synapse/log.config:/cfg/log.config:ro
+      - ./synapse/lk-jwt-appservice.yaml:/cfg/lk-jwt-appservice.yaml:ro
+      # Named volume, NOT a bind mount: synapse's sqlite over a macOS/Windows
+      # bind mount produces `sqlite3.OperationalError: disk I/O error` under
+      # load (observed wedging the whole homeserver mid-test). The volume is
+      # removed by `docker compose down -v` (make backend-down), so every
+      # stack restart starts from a clean homeserver — everything in it is
+      # throwaway dev state (test users are provisioned per run).
+      - synapse-data:/data
+      - ./data/tls:/data/tls:ro
+    ports:
+      # Client-server API, plain HTTP. 8448 (federation, TLS) is deliberately
+      # NOT published: only lk-jwt-service needs it, in-network.
+      - "8008:8008"
+    depends_on:
+      init-certs:
+        condition: service_completed_successfully
+    # The image ships a curl-based healthcheck with a 15s interval; override it
+    # to converge faster on CI.
+    healthcheck:
+      test: ["CMD", "curl", "-fSs", "http://localhost:8008/health"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  # MatrixRTC authorisation service (MSC4195). Serves both generations from one
+  # instance: the legacy endpoints clients call directly (`/sfu/get`,
+  # `/get_token`), and — as the application service registered in
+  # synapse/lk-jwt-appservice.yaml — the C-S endpoints Synapse proxies to it
+  # (`/_matrix/client/…/rtc/livekit/{get_token,delegate_delayed_leave}`).
+  auth-service:
+    # An image of lk-jwt-service's main (0c75df2): no release yet lets a user
+    # relayed over federation publish (#251), which the MSC SFU fallback to
+    # another homeserver's SFU needs. Move to the first release that does.
+    image: ghcr.io/element-hq/lk-jwt-service:sha-0c75df2
+    # lk-jwt uses LIVEKIT_URL for two things at once: the URL it hands back to
+    # clients in /get_token responses, AND its own RoomService endpoint for
+    # creating the room on the SFU (full-access path). One URL must therefore
+    # work from the host and from inside this container. Sharing the SFU's
+    # network namespace makes `localhost:7880` mean the SFU in both places
+    # (host side via the published port). DNS for `synapse` still resolves —
+    # the shared namespace is sfu-net's, which sits on the compose network.
+    network_mode: "service:sfu-net"
+    environment:
+      LIVEKIT_JWT_BIND: ":6080"
+      LIVEKIT_URL: "${LIVEKIT_WS_URL:-ws://localhost:7880}"
+      LIVEKIT_KEY: devkey
+      LIVEKIT_SECRET: secret
+      # Legacy endpoints only: the application-service path checks room
+      # membership through the homeserver instead. synapse3's users come here
+      # in the room-state shared-SFU run.
+      LIVEKIT_FULL_ACCESS_HOMESERVERS: "synapse,synapse3"
+      LIVEKIT_AS_REGISTRATION_FILE: /etc/lk-jwt-service/appservice.yaml
+      LIVEKIT_HS_SERVER_NAME: synapse
+      # `synapse` publishes no .well-known, so say where its C-S API is.
+      LIVEKIT_CS_API_URL_OVERRIDES: "synapse=http://synapse:8008"
+      # Synapse's federation listener uses the self-signed cert from init-certs.
+      LIVEKIT_INSECURE_SKIP_VERIFY_TLS: YES_I_KNOW_WHAT_I_AM_DOING
+      # Verbose by default: this is a dev/test stack and the auth hop is the
+      # most opaque failure point (CI dumps these logs after every run).
+      LIVEKIT_LOG_LEVEL: debug
+    volumes:
+      - ./synapse/lk-jwt-appservice.yaml:/etc/lk-jwt-service/appservice.yaml:ro
+    depends_on:
+      synapse:
+        condition: service_healthy
+      livekit:
+        condition: service_healthy
+    # The image's own check (/lk-jwt-service-healthcheck, which reads
+    # LIVEKIT_JWT_BIND), polled faster than its 30 s default so `up --wait`
+    # does not sit in "starting".
+    healthcheck:
+      test: ["CMD", "/lk-jwt-service-healthcheck"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+  # Owns the network namespace (and the published ports) the first SFU and its
+  # auth-service share, so either can be stopped without taking the other's
+  # network down: the resilience runs stop an SFU while its homeserver still
+  # relays tokens through the auth-service. Carries the `livekit` name, which
+  # the namespace's members cannot hold themselves.
+  sfu-net:
+    image: alpine:3.20
+    command: ["sleep", "infinity"]
+    init: true
+    networks:
+      default:
+        aliases: [livekit]
+    ports:
+      - "7880:7880/tcp" # signalling WebSocket + HTTP
+      - "7881:7881/tcp" # ICE over TCP (fallback when UDP is blocked)
+      - "50100-50200:50100-50200/udp" # WebRTC media (keep the range small: one iptables entry per port)
+      - "6080:6080/tcp" # auth-service
+      - "6082:6082/tcp" # auth-service3
+
+  livekit:
+    image: livekit/livekit-server:v1.10.1
+    command: --config /etc/livekit.yaml
+    network_mode: "service:sfu-net"
+    volumes:
+      - ./livekit/livekit.yaml:/etc/livekit.yaml:ro
+    # Same probe the official livekit-helm chart uses; the alpine base ships
+    # busybox wget.
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:7880/"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+  # ---- Second focus (MSC4195 multi-SFU scenarios) --------------------------
+  # A full second SFU + authorisation-service pair, so tests can put each
+  # participant on a different focus and exercise cross-focus subscribe. Same
+  # pattern as the first pair; every published port is shifted, and the UDP
+  # media ranges must never overlap between the two SFUs.
+
+  # A homeserver proxies `rtc/livekit` to exactly one application service and
+  # one lk-jwt-service serves one SFU, so a second focus on the C-S API means a
+  # second homeserver, federated with the first. MSC tokens for this SFU come
+  # from synapse2; a synapse user's request is relayed to it over federation.
+  synapse2:
+    image: ghcr.io/element-hq/synapse:v1.161.0
+    environment:
+      SYNAPSE_CONFIG_PATH: /cfg/homeserver.yaml
+      UID: "0"
+      GID: "0"
+    volumes:
+      - ./synapse/homeserver2.yaml:/cfg/homeserver.yaml:ro
+      - ./synapse/log.config:/cfg/log.config:ro
+      - ./synapse/lk-jwt-appservice2.yaml:/cfg/lk-jwt-appservice2.yaml:ro
+      # A named volume, as synapse's.
+      - synapse2-data:/data
+      - ./data/tls:/data/tls:ro
+    ports:
+      - "8009:8008"
+    depends_on:
+      init-certs:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-fSs", "http://localhost:8008/health"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  # As auth-service, for the second SFU and synapse2. The legacy endpoints
+  # keep serving synapse users, as the room-state multi-SFU runs need.
+  auth-service2:
+    image: ghcr.io/element-hq/lk-jwt-service:sha-0c75df2
+    network_mode: "service:sfu2-net"
+    environment:
+      LIVEKIT_JWT_BIND: ":6081"
+      LIVEKIT_URL: "${LIVEKIT_WS_URL_2:-ws://localhost:7890}"
+      LIVEKIT_KEY: devkey
+      LIVEKIT_SECRET: secret
+      LIVEKIT_FULL_ACCESS_HOMESERVERS: synapse
+      LIVEKIT_AS_REGISTRATION_FILE: /etc/lk-jwt-service/appservice.yaml
+      LIVEKIT_HS_SERVER_NAME: synapse2
+      LIVEKIT_CS_API_URL_OVERRIDES: "synapse2=http://synapse2:8008"
+      LIVEKIT_INSECURE_SKIP_VERIFY_TLS: YES_I_KNOW_WHAT_I_AM_DOING
+      LIVEKIT_LOG_LEVEL: debug
+    volumes:
+      - ./synapse/lk-jwt-appservice2.yaml:/etc/lk-jwt-service/appservice.yaml:ro
+    depends_on:
+      synapse:
+        condition: service_healthy
+      synapse2:
+        condition: service_healthy
+      livekit2:
+        condition: service_healthy
+    # As auth-service: the image's check, polled faster than its default.
+    healthcheck:
+      test: ["CMD", "/lk-jwt-service-healthcheck"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+  # As sfu-net, for the second pair.
+  sfu2-net:
+    image: alpine:3.20
+    command: ["sleep", "infinity"]
+    init: true
+    networks:
+      default:
+        aliases: [livekit2]
+    ports:
+      - "7890:7890/tcp" # signalling WebSocket + HTTP
+      - "7891:7891/tcp" # ICE over TCP
+      - "50300-50400:50300-50400/udp" # WebRTC media (distinct from SFU 1's range)
+      - "6081:6081/tcp" # auth-service2
+
+  livekit2:
+    image: livekit/livekit-server:v1.10.1
+    command: --config /etc/livekit.yaml
+    network_mode: "service:sfu2-net"
+    volumes:
+      - ./livekit/livekit2.yaml:/etc/livekit.yaml:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:7890/"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+  # ---- Third homeserver, sharing the first SFU -----------------------------
+  # synapse3's authorisation service, auth-service3, mints tokens for the
+  # *first* SFU, as auth-service does for synapse. Prior to https://github.com/element-hq/lk-jwt-service/pull/295
+  # (and after it has been removed again), a synapse user and a synapse3
+  # user in one call publish on two foci whose tokens are for the same SFU
+  # room and identity, which the shared-SFU e2e runs need.
+  synapse3:
+    image: ghcr.io/element-hq/synapse:v1.161.0
+    environment:
+      SYNAPSE_CONFIG_PATH: /cfg/homeserver.yaml
+      UID: "0"
+      GID: "0"
+    volumes:
+      - ./synapse/homeserver3.yaml:/cfg/homeserver.yaml:ro
+      - ./synapse/log.config:/cfg/log.config:ro
+      - ./synapse/lk-jwt-appservice3.yaml:/cfg/lk-jwt-appservice3.yaml:ro
+      # A named volume, as synapse's.
+      - synapse3-data:/data
+      - ./data/tls:/data/tls:ro
+    ports:
+      - "8010:8008"
+    depends_on:
+      init-certs:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-fSs", "http://localhost:8008/health"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  # As auth-service, for synapse3 and, again, the first SFU. It shares
+  # sfu-net with auth-service on its own port. The legacy endpoints serve
+  # both homeservers' users, as the room-state shared-SFU run needs.
+  auth-service3:
+    image: ghcr.io/element-hq/lk-jwt-service:sha-0c75df2
+    network_mode: "service:sfu-net"
+    environment:
+      LIVEKIT_JWT_BIND: ":6082"
+      LIVEKIT_URL: "${LIVEKIT_WS_URL:-ws://localhost:7880}"
+      LIVEKIT_KEY: devkey
+      LIVEKIT_SECRET: secret
+      LIVEKIT_FULL_ACCESS_HOMESERVERS: "synapse,synapse3"
+      LIVEKIT_AS_REGISTRATION_FILE: /etc/lk-jwt-service/appservice.yaml
+      LIVEKIT_HS_SERVER_NAME: synapse3
+      LIVEKIT_CS_API_URL_OVERRIDES: "synapse3=http://synapse3:8008"
+      LIVEKIT_INSECURE_SKIP_VERIFY_TLS: YES_I_KNOW_WHAT_I_AM_DOING
+      LIVEKIT_LOG_LEVEL: debug
+    volumes:
+      - ./synapse/lk-jwt-appservice3.yaml:/etc/lk-jwt-service/appservice.yaml:ro
+    depends_on:
+      synapse:
+        condition: service_healthy
+      synapse3:
+        condition: service_healthy
+      livekit:
+        condition: service_healthy
+    # As auth-service: the image's check, polled faster than its default.
+    healthcheck:
+      test: ["CMD", "/lk-jwt-service-healthcheck"]
+      interval: 3s
+      timeout: 5s
+      retries: 20

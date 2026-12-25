@@ -1,0 +1,30 @@
+# Copyright 2026 Element Creations Ltd.
+#
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Element-Commercial
+# Please see LICENSE in the repository root for full details.
+
+# LiveKit SFU config for the dev/test stack, adapted from Element Call's
+# backend/dev_livekit.yaml.
+
+port: 7880
+bind_addresses:
+  - "0.0.0.0"
+rtc:
+  tcp_port: 7881
+  port_range_start: 50100
+  port_range_end: 50200
+  use_external_ip: false
+  # Advertise loopback in ICE candidates: the test clients run on the host and
+  # reach the container through the ports docker publishes on localhost.
+  node_ip: 127.0.0.1
+keys:
+  devkey: secret
+room:
+  auto_create: false
+# Participant lifecycle to lk-jwt-service, which needs it for delegated delayed
+# leaves (MSC4195): a disconnect is when it sends the member's leave. It shares
+# this SFU's network namespace, hence localhost. Signed with a key from `keys`.
+webhook:
+  api_key: devkey
+  urls:
+    - http://localhost:6080/sfu_webhook

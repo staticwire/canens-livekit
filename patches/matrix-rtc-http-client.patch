@@ -1,0 +1,13 @@
+matrix-sdk 0.21 returns its own type from `http_client()`; `raw()` gives the client of reqwest.
+
+--- a/crates/matrix-rtc-matrix-sdk/src/rtc_requests.rs
++++ b/crates/matrix-rtc-matrix-sdk/src/rtc_requests.rs
+@@ -37,7 +37,7 @@
+
+ async fn get(client: &Client, path: &str, field: &str) -> Result<Option<Value>, BackendError> {
+     let url = client.homeserver().join(path).map_err(error)?;
+-    let mut request = client.http_client().get(url);
++    let mut request = client.http_client().raw().get(url);
+     if let Some(token) = client.access_token() {
+         request = request.bearer_auth(token);
+     }

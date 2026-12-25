@@ -1,0 +1,43 @@
+version: 2
+# update.yml moves the libraries, every crate and clang. Hostile releases of the tools get a week to
+# be found and pulled before Dependabot proposes them.
+updates:
+  - package-ecosystem: "github-actions"
+    directories: ["/", "/.github/actions/*"]
+    schedule:
+      interval: "daily"
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "ci"
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: "docker"
+    directory: "/ci-image"
+    schedule:
+      interval: "daily"
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "ci"
+    groups:
+      images:
+        patterns: ["*"]
+  # The LiveKit server of the stereo test
+  - package-ecosystem: "docker-compose"
+    directory: "/ci"
+    schedule:
+      interval: "daily"
+    cooldown:
+      default-days: 1 # zizmor: ignore[dependabot-cooldown] official releases, for tests only
+    commit-message:
+      prefix: "ci"
+  - package-ecosystem: "rust-toolchain"
+    directory: "/"
+    schedule:
+      interval: "daily"
+    cooldown:
+      default-days: 1 # zizmor: ignore[dependabot-cooldown] official releases, for tests only
+    commit-message:
+      prefix: "build"

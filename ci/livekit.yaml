@@ -1,0 +1,11 @@
+# Server of the stereo test. It listens on the loopback interface only.
+port: 27483
+bind_addresses: ["127.0.0.1"]
+keys:
+  probe: only-for-a-server-on-the-loopback-interface
+rtc:
+  tcp_port: 27484
+  udp_port: 27485
+  use_external_ip: false
+  node_ip: 127.0.0.1
+  enable_loopback_candidate: true

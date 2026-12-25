@@ -1,0 +1,13 @@
+# The server of the stereo test. Dependabot updates the tag and the digest.
+services:
+  livekit:
+    image: livekit/livekit-server:v1.14.1@sha256:d5156d09b1053fd51a11d4cb568031185813044ea6a93a19363705fa270b1b3c
+    command: --config /etc/livekit.yaml
+    network_mode: host
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:27483/"]
+      interval: 2s
+      timeout: 5s
+      retries: 15

@@ -1,0 +1,132 @@
+name: Update
+
+# Proposes the newest version of each component in a pull request of its own, so one that breaks
+# holds back no other. CI measures the result, and green pull requests merge themselves.
+on:
+  schedule:
+    - cron: "23 2 * * *"
+  # Branches of the other components start again from the new main
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: update
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  update:
+    name: ${{ matrix.component }}
+    if: github.repository == 'staticwire/canens-livekit'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [livekit, matrix-rtc, matrix-sdk, probe, crates, clang]
+    # The key of the App is a secret of this environment, which only main can use
+    environment:
+      name: release
+      deployment: false
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Reads sources and builds nothing, so no code of upstream runs beside the token
+      - name: Move the component to its newest version
+        id: update
+        env:
+          COMPONENT: ${{ matrix.component }}
+        run: |
+          title=$(scripts/update.sh "$COMPONENT")
+          echo "title=$title" >>"$GITHUB_OUTPUT"
+
+      # CI starts on pull requests of the App, and waits for an approval on those of the workflow
+      - name: Create the token of the App
+        id: app-token
+        if: steps.update.outputs.title != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Propose the change
+        if: steps.update.outputs.title != ''
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: update-${{ matrix.component }}
+          TITLE: ${{ steps.update.outputs.title }}
+        run: .github/scripts/propose.sh "$BRANCH" "$TITLE"
+
+  dependabot:
+    name: dependabot
+    if: github.repository == 'staticwire/canens-livekit'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment:
+      name: release
+      deployment: false
+    permissions: {}
+    steps:
+      - name: Create the token of the App
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+
+      - name: Turn on auto-merge for Dependabot
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          mapfile -t prs < <(gh pr list -R "$REPO" --author app/dependabot --state open \
+            --json number,autoMergeRequest --jq '.[] | select(.autoMergeRequest == null) | .number')
+          for pr in "${prs[@]}"; do
+            gh pr merge "$pr" -R "$REPO" --auto --squash
+          done
+
+  # Red updates change nothing that is published, so an issue is what makes them visible
+  report:
+    name: report
+    needs: [update, dependabot]
+    if: ${{ !cancelled() && github.event_name != 'push' && github.repository == 'staticwire/canens-livekit' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write # opens or comments on the issue
+      pull-requests: read # finds updates that do not merge
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Report updates that failed or do not merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          FAILED: ${{ contains(needs.*.result, 'failure') }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [[ "$FAILED" == true ]]; then
+            .github/scripts/report-issue.sh "Update failed" "$RUN_URL"
+          fi
+          stuck=$(gh pr list -R "$REPO" --state open --json number,headRefName,createdAt,author --jq '
+            .[] | select((.headRefName | startswith("update-")) or .author.login == "app/dependabot")
+            | select(now - (.createdAt | fromdate) > 86400) | "- #\(.number)"')
+          if [[ -n "$stuck" ]]; then
+            .github/scripts/report-issue.sh "Updates do not merge" \
+              "$(printf 'Open for more than a day, see their checks:\n\n%s\n' "$stuck")"
+          fi

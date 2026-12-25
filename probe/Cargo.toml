@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+[package]
+name = "canens-livekit-probe"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+description = "Measures what a listener hears of a stereo track."
+
+[dev-dependencies]
+base64 = "0.23"
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+hmac = "0.13"
+livekit.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

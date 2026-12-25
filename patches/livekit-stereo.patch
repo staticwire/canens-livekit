@@ -1,0 +1,18 @@
+LiveKit servers make every track mono whose request does not carry the stereo feature.
+
+--- a/src/room/participant/local_participant.rs
++++ b/src/room/participant/local_participant.rs
+@@ -84,6 +84,13 @@
+         req.audio_features.push(proto::AudioTrackFeature::TfPreconnectBuffer as i32);
+     }
+
++    // Canens: without this feature the server makes the track mono.
++    if let LocalTrack::Audio(audio_track) = &track {
++        if audio_track.rtc_source().num_channels() == 2 {
++            req.audio_features.push(proto::AudioTrackFeature::TfStereo as i32);
++        }
++    }
++
+     req.packet_trailer_features =
+         options.frame_metadata_features.to_proto().into_iter().map(|f| f as i32).collect();
+

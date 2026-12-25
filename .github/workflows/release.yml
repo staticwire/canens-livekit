@@ -1,0 +1,48 @@
+name: Release
+
+# Tags main when the libraries changed: the version of LiveKit, then "-r2", "-r3" and so on for
+# more releases of the same version. main takes only what CI passed.
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  release:
+    name: release
+    if: github.repository == 'staticwire/canens-livekit'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write # creates the tag and its release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Tag the commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          last=$(git describe --tags --abbrev=0 2>/dev/null || true)
+          if [[ -n "$last" ]] && git diff --quiet "$last" HEAD -- livekit crates stand Cargo.toml; then
+            echo "The libraries are those of $last"
+            exit 0
+          fi
+          . ./versions.env
+          tag=$LIVEKIT_VERSION
+          for n in {2..999}; do
+            git rev-parse -q --verify "refs/tags/$tag" >/dev/null || break
+            tag=$LIVEKIT_VERSION-r$n
+          done
+          notes=$(printf '%s\n' "- livekit $LIVEKIT_VERSION" \
+            "- matrix-rust-rtc [\`${MATRIX_RTC_COMMIT:0:7}\`](https://github.com/element-hq/matrix-rust-rtc/commit/$MATRIX_RTC_COMMIT)" \
+            "- matrix-sdk $MATRIX_SDK_VERSION")
+          gh release create "$tag" -R "$REPO" --target "$GITHUB_SHA" --title "$tag" --notes "$notes"

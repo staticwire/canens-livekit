@@ -1,0 +1,8 @@
+name: Install clang
+description: Installs clang from apt.llvm.org and exports CC, CXX and LIBCLANG_PATH for libwebrtc.
+runs:
+  using: composite
+  steps:
+    - name: Install clang
+      shell: bash
+      run: scripts/install-clang.sh
