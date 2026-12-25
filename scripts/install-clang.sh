@@ -51,6 +51,7 @@ fi
 gpg --batch --no-default-keyring --keyring "$work/llvm.gpg" --export --output "$work/llvm.keyring" "$fingerprint"
 "${sudo[@]}" install -D -m 0644 "$work/llvm.keyring" /etc/apt/keyrings/apt.llvm.org.gpg
 
+# shellcheck source=/dev/null
 codename=$(. /etc/os-release && echo "$VERSION_CODENAME")
 echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.gpg] https://apt.llvm.org/$codename/ llvm-toolchain-$codename-$version main" |
     "${sudo[@]}" tee /etc/apt/sources.list.d/llvm.list >/dev/null
