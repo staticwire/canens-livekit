@@ -6,7 +6,7 @@ set -euo pipefail
 
 # LLVM Debian Archive Automatic Signing Key
 fingerprint=6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
-version=21
+version=23
 
 sudo=()
 if [ "$(id -u)" -ne 0 ]; then
